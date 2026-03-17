@@ -1,0 +1,1015 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Orbit Wreck - Free HTML5 Game</title>
+  <meta name="description" content="Play Orbit Wreck - Swipe to flip your ship's orbit lane while the entire screen slowly spins around a collapsing star.">
+  <meta property="og:title" content="Orbit Wreck - Free HTML5 Game">
+  <meta property="og:description" content="Dodge debris and collect stellar fragments as you orbit a collapsing star. One-tap lane switching, spinning world, pure hyper-casual fun.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://balinti.github.io/orbit-wreck/">
+  <meta property="og:image" content="https://balinti.github.io/orbit-wreck/preview.png">
+  <meta name="theme-color" content="#0a0a1a">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Orbit Wreck - Free HTML5 Game">
+  <meta name="twitter:description" content="Dodge debris orbiting a collapsing star. One tap = lane flip. How long can you survive?">
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #03030f;
+      display: flex; align-items: center; justify-content: center;
+      overflow: hidden;
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      touch-action: none;
+      user-select: none;
+    }
+    #wrap {
+      position: relative;
+      width: min(420px, 100vw);
+      height: min(750px, 100vh);
+      overflow: hidden;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      image-rendering: pixelated;
+    }
+  </style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+/* ============================================================
+   ORBIT WRECK — Hyper-casual HTML5 Canvas Game
+   Single-file vanilla JS + Canvas 2D
+   ============================================================ */
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const wrap = document.getElementById('wrap');
+
+// ── High-DPI scaling ──────────────────────────────────────────
+let DPR = window.devicePixelRatio || 1;
+let W, H;
+function resize() {
+  DPR = window.devicePixelRatio || 1;
+  W = wrap.clientWidth;
+  H = wrap.clientHeight;
+  canvas.width  = W * DPR;
+  canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+resize();
+window.addEventListener('resize', () => { resize(); if (state !== 'playing') drawStatic(); });
+
+// ── Constants ─────────────────────────────────────────────────
+const LANE_COUNT   = 3;
+const LANE_BASE    = [0.22, 0.38, 0.54]; // fraction of min(W,H)/2
+const SHIP_SIZE    = 10;
+const SHIP_TRAIL   = 16;
+const DEBRIS_SIDES = [5, 6, 7, 8];
+const FLARE_SCORES = [25, 50, 100, 175, 275];
+
+// ── State ─────────────────────────────────────────────────────
+let state = 'start'; // 'start' | 'playing' | 'gameover'
+let score, bestScore, hue;
+let fieldAngle, fieldRotSpeed;
+let shipLane, shipAngle, shipAngSpeed;
+let starRadius, starMaxRadius, starMinRadius, starCollapseRate;
+let collapseProgress; // 0→1 (1 = dead)
+let debris, rings, fragments, particles, trail;
+let shakeX, shakeY, shakeDur;
+let tapCount, lastTapTime;
+let flareActive, flareTimer, flarePhase, flareNextScore;
+let nearMissTimer;
+let flareSafeLane;
+let dt, lastTime;
+let spawnTimer, spawnInterval;
+let ringTimer, ringInterval;
+let fragTimer, fragInterval;
+let diffMult;
+let gameOverAnim, gameOverRing;
+let flashAlpha;
+
+// ── localStorage ──────────────────────────────────────────────
+function loadBest() { return parseInt(localStorage.getItem('orbitwreck_best') || '0', 10); }
+function saveBest(v) { localStorage.setItem('orbitwreck_best', v); }
+
+// ── Maths ─────────────────────────────────────────────────────
+const TAU = Math.PI * 2;
+function lerp(a, b, t) { return a + (b - a) * t; }
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+function randRange(a, b) { return a + Math.random() * (b - a); }
+function polar(cx, cy, r, a) { return { x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r }; }
+
+// Lane radius for current canvas size
+function laneR(i) {
+  const base = Math.min(W, H) * 0.5;
+  return base * LANE_BASE[i];
+}
+
+// ── Init / Reset ──────────────────────────────────────────────
+function initGame() {
+  score = 0;
+  bestScore = loadBest();
+  hue = 200;
+  fieldAngle = 0;
+  fieldRotSpeed = 0.004;
+  shipLane = 1;
+  shipAngle = -Math.PI / 2; // start at top
+  shipAngSpeed = 0.018;
+  starMaxRadius = Math.min(W, H) * 0.09;
+  starMinRadius = 6;
+  starRadius = starMaxRadius;
+  starCollapseRate = 0.0006;
+  collapseProgress = 0;
+  debris = [];
+  rings = [];
+  fragments = [];
+  particles = [];
+  trail = [];
+  shakeX = 0; shakeY = 0; shakeDur = 0;
+  tapCount = 0; lastTapTime = 0;
+  flareActive = false; flareTimer = 0; flarePhase = 'none'; flareNextScore = FLARE_SCORES[0];
+  flareSafeLane = 1;
+  nearMissTimer = 0;
+  spawnTimer = 0; spawnInterval = 2.2;
+  ringTimer = 0;  ringInterval = 3.5;
+  fragTimer = 0;  fragInterval = 4.0;
+  diffMult = 1;
+  gameOverAnim = 0; gameOverRing = null;
+  flashAlpha = 0;
+  dt = 0; lastTime = 0;
+}
+
+// ── Input ─────────────────────────────────────────────────────
+let pendingInput = false;
+let pendingDouble = false;
+
+function handleInput() {
+  if (state === 'start') {
+    state = 'playing';
+    initGame();
+    requestAnimationFrame(loop);
+    return;
+  }
+  if (state === 'gameover') {
+    state = 'playing';
+    initGame();
+    return;
+  }
+  // playing
+  if (flareActive && flarePhase === 'danger') return; // blocked during danger window
+  const now = performance.now();
+  if (now - lastTapTime < 280) {
+    // double tap → shift inward
+    pendingDouble = true;
+  } else {
+    pendingInput = true;
+  }
+  lastTapTime = now;
+}
+
+canvas.addEventListener('pointerdown', (e) => { e.preventDefault(); handleInput(); });
+document.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); handleInput(); }
+});
+
+// ── Particles ─────────────────────────────────────────────────
+function spawnParticles(x, y, count, colorH, speed, life) {
+  for (let i = 0; i < count; i++) {
+    const a = Math.random() * TAU;
+    const s = randRange(speed * 0.4, speed);
+    particles.push({
+      x, y,
+      vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+      life, maxLife: life,
+      h: colorH + randRange(-20, 20),
+      s: 80, l: 65,
+      r: randRange(1.5, 3.5)
+    });
+  }
+}
+
+function spawnShatter(x, y, angle) {
+  for (let i = 0; i < 12; i++) {
+    const a = angle + randRange(-0.8, 0.8);
+    const s = randRange(60, 140);
+    particles.push({
+      x, y,
+      vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+      life: 0.5, maxLife: 0.5,
+      h: randRange(20, 50), s: 40, l: 55,
+      r: randRange(1, 3)
+    });
+  }
+}
+
+// ── Debris ────────────────────────────────────────────────────
+function spawnDebris() {
+  const lane = Math.floor(Math.random() * LANE_COUNT);
+  const angle = fieldAngle + Math.random() * TAU;
+  const sides = DEBRIS_SIDES[Math.floor(Math.random() * DEBRIS_SIDES.length)];
+  const speed = randRange(0.008, 0.016) * diffMult;
+  debris.push({
+    lane,
+    angle,
+    angSpeed: speed * (Math.random() < 0.5 ? 1 : -1),
+    rotSelf: 0,
+    rotSelfSpeed: randRange(-2, 2),
+    sides,
+    size: randRange(7, 13),
+    h: randRange(20, 55),
+    s: randRange(30, 50),
+    l: randRange(40, 60),
+    alive: true
+  });
+}
+
+function spawnRing() {
+  rings.push({ r: starRadius + 4, maxR: laneR(2) * 1.35, speed: randRange(55, 90) * diffMult, alpha: 1.0, dangerous: Math.random() < 0.35 });
+}
+
+function spawnFragment() {
+  const angle = fieldAngle + Math.random() * TAU;
+  fragments.push({ lane: 2, angle, size: 7, h: 52, alive: true });
+}
+
+// ── Lane switch animation ──────────────────────────────────────
+let laneFlash = null;
+function doLaneSwitch(dir) {
+  // dir: +1 = outward, -1 = inward
+  const newLane = clamp(shipLane + dir, 0, LANE_COUNT - 1);
+  if (newLane === shipLane) return;
+  laneFlash = { from: shipLane, to: newLane, t: 0 };
+  shipLane = newLane;
+}
+
+// ── Screen shake ──────────────────────────────────────────────
+function triggerShake(intensity, dur) {
+  shakeX = randRange(-intensity, intensity);
+  shakeY = randRange(-intensity, intensity);
+  shakeDur = dur;
+}
+
+// ── Collision ─────────────────────────────────────────────────
+function circlesOverlap(ax, ay, ar, bx, by, br) {
+  const dx = ax - bx, dy = ay - by;
+  return dx * dx + dy * dy < (ar + br) * (ar + br);
+}
+
+// ── Update ────────────────────────────────────────────────────
+function update(dtS) {
+  hue = (hue + dtS * 8) % 360;
+  diffMult = 1 + score * 0.012;
+  fieldRotSpeed = 0.004 + score * 0.00015;
+  fieldAngle += fieldRotSpeed * dtS * 60;
+  shipAngSpeed = 0.018 + score * 0.00012;
+
+  // ship angle advances
+  shipAngle += shipAngSpeed * dtS * 60;
+
+  // handle input
+  if (pendingDouble) {
+    pendingDouble = false;
+    pendingInput = false;
+    doLaneSwitch(-1);
+  } else if (pendingInput) {
+    pendingInput = false;
+    doLaneSwitch(+1);
+  }
+
+  // lane flash anim
+  if (laneFlash) {
+    laneFlash.t += dtS * 4;
+    if (laneFlash.t >= 1) laneFlash = null;
+  }
+
+  // trail
+  const cx = W / 2, cy = H / 2;
+  const sr = laneR(shipLane);
+  const sx = cx + Math.cos(shipAngle) * sr;
+  const sy = cy + Math.sin(shipAngle) * sr;
+  trail.unshift({ x: sx, y: sy, a: 1 });
+  if (trail.length > SHIP_TRAIL) trail.pop();
+  trail.forEach((t, i) => { t.a = (1 - i / SHIP_TRAIL) * 0.5; });
+
+  // star collapse
+  starCollapseRate = 0.00045 + score * 0.000018;
+  collapseProgress += starCollapseRate * dtS * 60;
+  starRadius = lerp(starMaxRadius, starMinRadius, Math.min(collapseProgress, 1));
+  if (collapseProgress >= 1) { triggerGameOver(); return; }
+
+  // flare logic
+  if (!flareActive && score >= flareNextScore) {
+    flareActive = true;
+    flareTimer = 0;
+    flarePhase = 'warning';
+    flareSafeLane = Math.floor(Math.random() * LANE_COUNT);
+    flashAlpha = 0;
+    const idx = FLARE_SCORES.indexOf(flareNextScore);
+    flareNextScore = idx < FLARE_SCORES.length - 1 ? FLARE_SCORES[idx + 1] : flareNextScore + 100;
+  }
+  if (flareActive) {
+    flareTimer += dtS;
+    if (flarePhase === 'warning' && flareTimer > 1.5) { flarePhase = 'danger'; flareTimer = 0; flashAlpha = 0.55; }
+    else if (flarePhase === 'danger' && flareTimer > 2.2) { flarePhase = 'cooldown'; flareTimer = 0; flashAlpha = 0; }
+    else if (flarePhase === 'cooldown' && flareTimer > 0.5) { flareActive = false; flarePhase = 'none'; }
+    if (flarePhase === 'danger') {
+      flashAlpha = 0.45 + Math.sin(flareTimer * 10) * 0.1;
+    } else if (flarePhase === 'cooldown') {
+      flashAlpha = lerp(flashAlpha, 0, dtS * 4);
+    }
+    // kill ship if on wrong lane during danger
+    if (flarePhase === 'danger' && shipLane !== flareSafeLane) {
+      // allow brief grace
+    }
+  } else { flashAlpha = lerp(flashAlpha, 0, dtS * 5); }
+
+  // shake decay
+  if (shakeDur > 0) {
+    shakeDur -= dtS;
+    shakeX = randRange(-6, 6) * (shakeDur / 0.3);
+    shakeY = randRange(-6, 6) * (shakeDur / 0.3);
+    if (shakeDur <= 0) { shakeX = 0; shakeY = 0; }
+  }
+
+  // near miss timer
+  if (nearMissTimer > 0) nearMissTimer -= dtS;
+
+  // spawn timers
+  spawnTimer += dtS;
+  if (spawnTimer >= spawnInterval / diffMult) {
+    spawnTimer = 0;
+    spawnInterval = Math.max(0.7, spawnInterval * 0.998);
+    const count = score > 50 ? 2 : 1;
+    for (let i = 0; i < count; i++) spawnDebris();
+  }
+  ringTimer += dtS;
+  if (ringTimer >= ringInterval / diffMult) {
+    ringTimer = 0;
+    ringInterval = Math.max(1.8, ringInterval * 0.999);
+    spawnRing();
+  }
+  fragTimer += dtS;
+  if (fragTimer >= fragInterval) {
+    fragTimer = 0;
+    spawnFragment();
+  }
+
+  // update debris
+  debris.forEach(d => {
+    d.angle += d.angSpeed * dtS * 60;
+    d.rotSelf += d.rotSelfSpeed * dtS;
+    const dr = laneR(d.lane);
+    const dx = cx + Math.cos(d.angle) * dr;
+    const dy = cy + Math.sin(d.angle) * dr;
+    // collision with ship
+    if (circlesOverlap(sx, sy, SHIP_SIZE * 0.7, dx, dy, d.size * 0.65) && d.alive) {
+      if (flareActive && flarePhase === 'danger' && shipLane === flareSafeLane) {
+        // safe during flare
+        d.alive = false;
+        spawnShatter(dx, dy, d.angle);
+        score++;
+      } else {
+        triggerGameOver(); return;
+      }
+    }
+    // near-miss: same lane, just passed
+    if (d.lane === shipLane && d.alive) {
+      const angleDiff = Math.abs(((d.angle - shipAngle) + Math.PI) % TAU - Math.PI);
+      if (angleDiff < 0.25 && angleDiff > 0.05) {
+        if (nearMissTimer <= 0) {
+          nearMissTimer = 0.4;
+          spawnShatter(dx, dy, d.angle);
+          score++;
+          spawnParticles(dx, dy, 6, 55, 80, 0.4);
+          d.alive = false;
+        }
+      }
+    }
+  });
+  debris = debris.filter(d => d.alive);
+
+  // update rings
+  rings.forEach(r => {
+    r.r += r.speed * dtS;
+    r.alpha = clamp(1 - (r.r - starRadius) / (r.maxR - starRadius), 0, 1);
+    // ring collision with ship — energy rings that are dangerous
+    if (r.dangerous) {
+      const shipOnRing = Math.abs(laneR(shipLane) - r.r) < 8;
+      if (shipOnRing) { triggerGameOver(); return; }
+    }
+  });
+  rings = rings.filter(r => r.r < r.maxR + 20);
+
+  // update fragments
+  fragments.forEach(f => {
+    const fr = laneR(f.lane);
+    const fx = cx + Math.cos(f.angle) * fr;
+    const fy = cy + Math.sin(f.angle) * fr;
+    if (circlesOverlap(sx, sy, SHIP_SIZE, fx, fy, f.size + 3) && f.alive) {
+      f.alive = false;
+      score += 3;
+      spawnParticles(fx, fy, 12, 52, 100, 0.6);
+    }
+  });
+  fragments = fragments.filter(f => f.alive);
+
+  // update particles
+  particles.forEach(p => {
+    p.x += p.vx * dtS;
+    p.y += p.vy * dtS;
+    p.vx *= 1 - dtS * 3;
+    p.vy *= 1 - dtS * 3;
+    p.life -= dtS;
+  });
+  particles = particles.filter(p => p.life > 0);
+
+  // flare danger kills player on wrong lane
+  if (flarePhase === 'danger' && flareTimer > 0.3) {
+    if (shipLane !== flareSafeLane) {
+      triggerGameOver(); return;
+    }
+  }
+
+  // score increments per second
+  if (Math.random() < dtS) score++;
+}
+
+// ── Game Over ─────────────────────────────────────────────────
+function triggerGameOver() {
+  if (state !== 'playing') return;
+  state = 'gameover';
+  if (score > bestScore) { bestScore = score; saveBest(score); }
+  triggerShake(12, 0.5);
+  // star explosion
+  const cx = W / 2, cy = H / 2;
+  spawnParticles(cx, cy, 60, 30, 300, 1.2);
+  spawnParticles(cx, cy, 40, 55, 200, 0.9);
+  gameOverRing = { r: starRadius, maxR: Math.min(W, H) * 0.7, speed: 340, alpha: 1 };
+  gameOverAnim = 0;
+  flashAlpha = 0.8;
+}
+
+// ── Draw ──────────────────────────────────────────────────────
+function draw() {
+  ctx.save();
+  if (shakeDur > 0) ctx.translate(shakeX, shakeY);
+
+  const cx = W / 2, cy = H / 2;
+
+  // background
+  const bgGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(W, H) * 0.8);
+  bgGrad.addColorStop(0, '#0d0820');
+  bgGrad.addColorStop(1, '#03030f');
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(0, 0, W, H);
+
+  // starfield
+  drawStarfield();
+
+  if (state === 'start') {
+    drawStartScreen();
+    ctx.restore();
+    return;
+  }
+
+  if (state === 'gameover') {
+    gameOverAnim += 0.016;
+    drawPlayfield(cx, cy);
+    drawGameOverScreen(cx, cy);
+    ctx.restore();
+    return;
+  }
+
+  // playing
+  drawPlayfield(cx, cy);
+
+  // HUD
+  drawHUD();
+
+  // flash overlay
+  if (flashAlpha > 0.01) {
+    const col = flarePhase === 'danger' ? `hsla(25,100%,55%,${flashAlpha})` : `hsla(45,100%,60%,${flashAlpha})`;
+    ctx.fillStyle = col;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  // safe lane indicator during flare
+  if (flareActive && flarePhase !== 'none') {
+    drawFlareUI(cx, cy);
+  }
+
+  ctx.restore();
+}
+
+// Star field (static-ish)
+const STARS = Array.from({ length: 80 }, () => ({
+  x: Math.random(), y: Math.random(),
+  r: Math.random() * 1.4 + 0.3,
+  b: Math.random()
+}));
+
+function drawStarfield() {
+  STARS.forEach(s => {
+    const blink = 0.5 + 0.5 * Math.sin(performance.now() * 0.001 * (0.5 + s.b));
+    ctx.beginPath();
+    ctx.arc(s.x * W, s.y * H, s.r, 0, TAU);
+    ctx.fillStyle = `rgba(255,255,255,${0.3 + blink * 0.4})`;
+    ctx.fill();
+  });
+}
+
+function drawPlayfield(cx, cy) {
+  // lane rings (faint dotted)
+  for (let i = 0; i < LANE_COUNT; i++) {
+    const r = laneR(i);
+    ctx.save();
+    ctx.setLineDash([4, 8]);
+    ctx.strokeStyle = `hsla(${hue + i * 40},60%,60%,${shipLane === i ? 0.35 : 0.12})`;
+    ctx.lineWidth = shipLane === i ? 1.5 : 0.8;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, TAU);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // lane flash arc
+  if (laneFlash) {
+    const t = laneFlash.t;
+    const fromR = laneR(laneFlash.from);
+    const toR   = laneR(laneFlash.to);
+    const r = lerp(fromR, toR, t);
+    ctx.save();
+    ctx.globalAlpha = (1 - t) * 0.8;
+    ctx.strokeStyle = `hsl(${hue + 60},100%,80%)`;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, shipAngle - 0.4, shipAngle + 0.4);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // energy rings
+  rings.forEach(r => {
+    ctx.save();
+    ctx.globalAlpha = r.alpha * (r.dangerous ? 0.9 : 0.45);
+    ctx.strokeStyle = r.dangerous ? `hsl(10,100%,60%)` : `hsl(185,100%,65%)`;
+    ctx.lineWidth = r.dangerous ? 2.5 : 1.2;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r.r, 0, TAU);
+    ctx.stroke();
+    ctx.restore();
+  });
+
+  // star (pulsing)
+  const pulse = 0.88 + 0.12 * Math.sin(performance.now() * 0.004);
+  const starGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, starRadius * pulse);
+  starGrad.addColorStop(0,   'rgba(255,240,200,1)');
+  starGrad.addColorStop(0.2, 'rgba(255,180,60,1)');
+  starGrad.addColorStop(0.6, 'rgba(255,80,20,0.85)');
+  starGrad.addColorStop(1,   'rgba(255,40,0,0)');
+  ctx.beginPath();
+  ctx.arc(cx, cy, starRadius * pulse * 1.1, 0, TAU);
+  ctx.fillStyle = starGrad;
+  ctx.fill();
+
+  // corona glow
+  const coronaGrad = ctx.createRadialGradient(cx, cy, starRadius * 0.5, cx, cy, starRadius * 2.5);
+  coronaGrad.addColorStop(0, 'rgba(255,120,20,0.15)');
+  coronaGrad.addColorStop(1, 'rgba(255,40,0,0)');
+  ctx.beginPath();
+  ctx.arc(cx, cy, starRadius * 2.5, 0, TAU);
+  ctx.fillStyle = coronaGrad;
+  ctx.fill();
+
+  // collapse meter arc
+  const meterR = starRadius + 10;
+  const meterAngle = TAU * (1 - collapseProgress);
+  ctx.save();
+  ctx.strokeStyle = `hsl(${lerp(120, 0, collapseProgress)},100%,55%)`;
+  ctx.lineWidth = 3;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.arc(cx, cy, meterR + starRadius * 0.15, -Math.PI / 2, -Math.PI / 2 + meterAngle);
+  ctx.stroke();
+  ctx.restore();
+
+  // stellar fragments
+  fragments.forEach(f => {
+    const fr = laneR(f.lane);
+    const fx = cx + Math.cos(f.angle) * fr;
+    const fy = cy + Math.sin(f.angle) * fr;
+    ctx.save();
+    ctx.translate(fx, fy);
+    ctx.rotate(performance.now() * 0.002);
+    ctx.fillStyle = `hsl(52,100%,65%)`;
+    ctx.shadowColor = '#ffe06a';
+    ctx.shadowBlur = 10;
+    const s = f.size;
+    ctx.beginPath();
+    ctx.moveTo(0, -s); ctx.lineTo(s * 0.5, 0);
+    ctx.lineTo(0, s);  ctx.lineTo(-s * 0.5, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  });
+
+  // debris
+  debris.forEach(d => {
+    const dr = laneR(d.lane);
+    const dx = cx + Math.cos(d.angle) * dr;
+    const dy = cy + Math.sin(d.angle) * dr;
+    ctx.save();
+    ctx.translate(dx, dy);
+    ctx.rotate(d.rotSelf);
+    ctx.fillStyle = `hsl(${d.h},${d.s}%,${d.l}%)`;
+    ctx.strokeStyle = `hsl(${d.h},${d.s}%,${d.l + 15}%)`;
+    ctx.lineWidth = 1;
+    // irregular polygon
+    ctx.beginPath();
+    for (let i = 0; i < d.sides; i++) {
+      const a = (i / d.sides) * TAU;
+      const jitter = 0.7 + 0.3 * Math.sin(i * 7.3);
+      const r = d.size * jitter;
+      if (i === 0) ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r);
+      else ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  });
+
+  // particles
+  particles.forEach(p => {
+    const alpha = p.life / p.maxLife;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r * alpha, 0, TAU);
+    ctx.fillStyle = `hsla(${p.h},${p.s}%,${p.l}%,${alpha})`;
+    ctx.fill();
+  });
+
+  // ship trail
+  trail.forEach((t, i) => {
+    ctx.beginPath();
+    ctx.arc(t.x, t.y, SHIP_SIZE * 0.4 * (1 - i / SHIP_TRAIL), 0, TAU);
+    ctx.fillStyle = `hsla(${hue + 40},100%,70%,${t.a})`;
+    ctx.fill();
+  });
+
+  // ship
+  const shipR = laneR(shipLane);
+  const sx = cx + Math.cos(shipAngle) * shipR;
+  const sy = cy + Math.sin(shipAngle) * shipR;
+  const shipFace = shipAngle + Math.PI / 2; // perpendicular = forward
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.rotate(shipFace);
+  ctx.shadowColor = `hsl(${hue + 60},100%,80%)`;
+  ctx.shadowBlur = 14;
+  ctx.fillStyle = `hsl(${hue + 40},100%,78%)`;
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, -SHIP_SIZE);
+  ctx.lineTo(SHIP_SIZE * 0.65, SHIP_SIZE * 0.7);
+  ctx.lineTo(0, SHIP_SIZE * 0.2);
+  ctx.lineTo(-SHIP_SIZE * 0.65, SHIP_SIZE * 0.7);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+
+  // game over ring
+  if (gameOverRing) {
+    gameOverRing.r += gameOverRing.speed * 0.016;
+    gameOverRing.alpha = clamp(1 - (gameOverRing.r / gameOverRing.maxR), 0, 1);
+    ctx.save();
+    ctx.globalAlpha = gameOverRing.alpha;
+    ctx.strokeStyle = `hsl(30,100%,65%)`;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(cx, cy, gameOverRing.r, 0, TAU);
+    ctx.stroke();
+    ctx.restore();
+    if (gameOverRing.r >= gameOverRing.maxR) gameOverRing = null;
+  }
+}
+
+function drawFlareUI(cx, cy) {
+  // Safe lane indicator
+  const safeR = laneR(flareSafeLane);
+  const phase = flarePhase;
+  const alpha = phase === 'warning' ? 0.7 : (phase === 'danger' ? 0.9 + Math.sin(performance.now() * 0.01) * 0.1 : 0.4);
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.strokeStyle = phase === 'danger' ? '#00ffaa' : '#ffee44';
+  ctx.lineWidth = phase === 'danger' ? 2.5 : 1.5;
+  ctx.setLineDash(phase === 'warning' ? [6, 6] : []);
+  ctx.beginPath();
+  ctx.arc(cx, cy, safeR, 0, TAU);
+  ctx.stroke();
+  ctx.restore();
+
+  // Text label
+  ctx.save();
+  ctx.globalAlpha = 0.95;
+  ctx.font = `bold ${Math.round(W * 0.042)}px system-ui`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  if (phase === 'warning') {
+    ctx.fillStyle = '#ffee44';
+    ctx.shadowColor = '#ffee44';
+    ctx.shadowBlur = 12;
+    ctx.fillText('⚠ SOLAR FLARE INCOMING', cx, H * 0.12);
+  } else if (phase === 'danger') {
+    ctx.fillStyle = '#ff4422';
+    ctx.shadowColor = '#ff4422';
+    ctx.shadowBlur = 18;
+    ctx.fillText('FLARE — STAY ON SAFE LANE!', cx, H * 0.12);
+  }
+  ctx.restore();
+}
+
+function drawHUD() {
+  // Score
+  ctx.save();
+  ctx.font = `bold ${Math.round(W * 0.072)}px system-ui`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.fillStyle = '#ffffff';
+  ctx.shadowColor = `hsl(${hue},100%,70%)`;
+  ctx.shadowBlur = 14;
+  ctx.fillText(score, W / 2, H * 0.04);
+  ctx.restore();
+
+  // Best
+  ctx.save();
+  ctx.font = `${Math.round(W * 0.032)}px system-ui`;
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'top';
+  ctx.fillStyle = 'rgba(255,255,255,0.45)';
+  ctx.fillText(`BEST ${bestScore}`, W * 0.96, H * 0.045);
+  ctx.restore();
+
+  // collapse warning pulse
+  if (collapseProgress > 0.7) {
+    const warn = (collapseProgress - 0.7) / 0.3;
+    ctx.save();
+    ctx.globalAlpha = warn * 0.4 * (0.5 + 0.5 * Math.sin(performance.now() * 0.008));
+    ctx.fillStyle = '#ff2200';
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+    ctx.save();
+    ctx.font = `bold ${Math.round(W * 0.038)}px system-ui`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.fillStyle = `rgba(255,60,20,${warn * 0.9})`;
+    ctx.shadowColor = '#ff2200';
+    ctx.shadowBlur = 10;
+    ctx.fillText('STAR COLLAPSING!', W / 2, H * 0.96);
+    ctx.restore();
+  }
+
+  // near miss toast
+  if (nearMissTimer > 0) {
+    const a = nearMissTimer / 0.4;
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.font = `bold ${Math.round(W * 0.045)}px system-ui`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#ffe566';
+    ctx.shadowColor = '#ffe566';
+    ctx.shadowBlur = 16;
+    ctx.fillText('NEAR MISS +1', W / 2, H * 0.22);
+    ctx.restore();
+  }
+}
+
+function drawStartScreen() {
+  const cx = W / 2, cy = H / 2;
+
+  // Draw mini star
+  const sg = ctx.createRadialGradient(cx, cy + H * 0.06, 0, cx, cy + H * 0.06, 42);
+  sg.addColorStop(0, 'rgba(255,240,180,1)');
+  sg.addColorStop(0.3, 'rgba(255,160,40,0.9)');
+  sg.addColorStop(1, 'rgba(255,40,0,0)');
+  ctx.beginPath();
+  ctx.arc(cx, cy + H * 0.06, 50, 0, TAU);
+  ctx.fillStyle = sg;
+  ctx.fill();
+
+  // orbiting ship preview
+  const t = performance.now() * 0.0008;
+  const previewR = 68;
+  const px = cx + Math.cos(t) * previewR;
+  const py = (cy + H * 0.06) + Math.sin(t) * previewR;
+  ctx.save();
+  ctx.translate(px, py);
+  ctx.rotate(t + Math.PI / 2);
+  ctx.fillStyle = 'hsl(200,100%,75%)';
+  ctx.shadowColor = 'hsl(200,100%,75%)';
+  ctx.shadowBlur = 12;
+  ctx.beginPath();
+  ctx.moveTo(0, -9); ctx.lineTo(6, 7); ctx.lineTo(0, 2); ctx.lineTo(-6, 7);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+
+  // Title
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  // Shadow / glow
+  ctx.font = `900 ${Math.round(W * 0.135)}px system-ui`;
+  ctx.fillStyle = 'rgba(255,120,30,0.18)';
+  ctx.fillText('ORBIT', cx + 2, cy - H * 0.285 + 2);
+  ctx.fillText('WRECK', cx + 2, cy - H * 0.17 + 2);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.shadowColor = 'hsl(30,100%,65%)';
+  ctx.shadowBlur = 22;
+  ctx.fillText('ORBIT', cx, cy - H * 0.285);
+  ctx.fillText('WRECK', cx, cy - H * 0.17);
+  ctx.restore();
+
+  // Tagline
+  ctx.save();
+  ctx.font = `${Math.round(W * 0.038)}px system-ui`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = 'rgba(180,200,255,0.75)';
+  ctx.fillText('Dodge debris · Collect fragments', cx, cy + H * 0.22);
+  ctx.fillText('Survive the collapsing star', cx, cy + H * 0.27);
+  ctx.restore();
+
+  // Tap to start pulse
+  const pulse2 = 0.6 + 0.4 * Math.abs(Math.sin(performance.now() * 0.002));
+  ctx.save();
+  ctx.globalAlpha = pulse2;
+  ctx.font = `bold ${Math.round(W * 0.052)}px system-ui`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ffffff';
+  ctx.shadowColor = 'hsl(200,100%,80%)';
+  ctx.shadowBlur = 18;
+  ctx.fillText('TAP TO START', cx, cy + H * 0.35);
+  ctx.restore();
+
+  // Controls hint
+  ctx.save();
+  ctx.font = `${Math.round(W * 0.029)}px system-ui`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = 'rgba(255,255,255,0.35)';
+  ctx.fillText('Tap = outer lane · Double-tap = inner lane', cx, cy + H * 0.42);
+  ctx.restore();
+
+  // Best score
+  const best = loadBest();
+  if (best > 0) {
+    ctx.save();
+    ctx.font = `${Math.round(W * 0.034)}px system-ui`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = 'rgba(255,220,80,0.7)';
+    ctx.fillText(`Best: ${best}`, cx, cy + H * 0.47);
+    ctx.restore();
+  }
+}
+
+function drawGameOverScreen(cx, cy) {
+  // dim overlay
+  const goDim = Math.min(gameOverAnim * 2.5, 0.75);
+  ctx.fillStyle = `rgba(0,0,0,${goDim})`;
+  ctx.fillRect(0, 0, W, H);
+
+  if (gameOverAnim < 0.3) return;
+
+  const fadeIn = clamp((gameOverAnim - 0.3) * 3, 0, 1);
+
+  ctx.save();
+  ctx.globalAlpha = fadeIn;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  ctx.font = `900 ${Math.round(W * 0.13)}px system-ui`;
+  ctx.fillStyle = '#ff4422';
+  ctx.shadowColor = '#ff6644';
+  ctx.shadowBlur = 24;
+  ctx.fillText('WRECKED', cx, cy - H * 0.17);
+
+  ctx.font = `bold ${Math.round(W * 0.065)}px system-ui`;
+  ctx.fillStyle = '#ffffff';
+  ctx.shadowColor = 'hsl(200,100%,70%)';
+  ctx.shadowBlur = 14;
+  ctx.fillText(`${score}`, cx, cy - H * 0.035);
+
+  ctx.font = `${Math.round(W * 0.035)}px system-ui`;
+  ctx.fillStyle = 'rgba(180,200,255,0.7)';
+  ctx.shadowBlur = 0;
+  ctx.fillText('SCORE', cx, cy + H * 0.025);
+
+  if (score >= bestScore && score > 0) {
+    const gbPulse = 0.7 + 0.3 * Math.abs(Math.sin(performance.now() * 0.003));
+    ctx.globalAlpha = fadeIn * gbPulse;
+    ctx.font = `bold ${Math.round(W * 0.042)}px system-ui`;
+    ctx.fillStyle = '#ffe566';
+    ctx.shadowColor = '#ffe566';
+    ctx.shadowBlur = 18;
+    ctx.fillText('NEW BEST!', cx, cy + H * 0.09);
+    ctx.globalAlpha = fadeIn;
+  }
+
+  ctx.font = `${Math.round(W * 0.033)}px system-ui`;
+  ctx.fillStyle = 'rgba(255,255,255,0.4)';
+  ctx.shadowBlur = 0;
+  ctx.fillText(`Best: ${bestScore}`, cx, cy + H * 0.155);
+
+  // Tap to retry pulse
+  const retryPulse = 0.6 + 0.4 * Math.abs(Math.sin(performance.now() * 0.002));
+  ctx.globalAlpha = fadeIn * retryPulse;
+  ctx.font = `bold ${Math.round(W * 0.05)}px system-ui`;
+  ctx.fillStyle = '#ffffff';
+  ctx.shadowColor = 'hsl(30,100%,70%)';
+  ctx.shadowBlur = 16;
+  ctx.fillText('TAP TO RETRY', cx, cy + H * 0.26);
+
+  ctx.restore();
+}
+
+// ── Static draw (for start screen animation) ──────────────────
+function drawStatic() {
+  ctx.save();
+  const cx = W / 2, cy = H / 2;
+  const bgGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(W, H) * 0.8);
+  bgGrad.addColorStop(0, '#0d0820');
+  bgGrad.addColorStop(1, '#03030f');
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(0, 0, W, H);
+  drawStarfield();
+  drawStartScreen();
+  ctx.restore();
+}
+
+// ── Main Loop ─────────────────────────────────────────────────
+function loop(ts) {
+  if (lastTime === 0) lastTime = ts;
+  dt = Math.min((ts - lastTime) / 1000, 0.05); // cap at 50ms
+  lastTime = ts;
+
+  if (state === 'playing') {
+    update(dt);
+  } else if (state === 'gameover') {
+    gameOverAnim += dt;
+    // particles still animate
+    particles.forEach(p => {
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vx *= 1 - dt * 3;
+      p.vy *= 1 - dt * 3;
+      p.life -= dt;
+    });
+    particles = particles.filter(p => p.life > 0);
+    if (shakeDur > 0) {
+      shakeDur -= dt;
+      shakeX = randRange(-6, 6) * (shakeDur / 0.5);
+      shakeY = randRange(-6, 6) * (shakeDur / 0.5);
+      if (shakeDur <= 0) { shakeX = 0; shakeY = 0; }
+    }
+    flashAlpha = lerp(flashAlpha, 0, dt * 2);
+  }
+
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// ── Start ─────────────────────────────────────────────────────
+bestScore = loadBest();
+// Animate start screen
+function startScreenLoop(ts) {
+  if (state !== 'start') return;
+  ctx.save();
+  const cx = W / 2, cy = H / 2;
+  const bgGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(W, H) * 0.8);
+  bgGrad.addColorStop(0, '#0d0820');
+  bgGrad.addColorStop(1, '#03030f');
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(0, 0, W, H);
+  drawStarfield();
+  drawStartScreen();
+  ctx.restore();
+  requestAnimationFrame(startScreenLoop);
+}
+requestAnimationFrame(startScreenLoop);
+</script>
+</body>
+</html>
